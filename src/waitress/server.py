@@ -19,6 +19,7 @@ import time
 
 from waitress import trigger
 from waitress.adjustments import Adjustments
+from waitress.buffers import InbufMemoryBudget
 from waitress.channel import HTTPChannel
 from waitress.compat import IPPROTO_IPV6, IPV6_V6ONLY
 from waitress.task import ThreadedTaskDispatcher
@@ -28,28 +29,63 @@ from . import wasyncore
 from .proxy_headers import proxy_headers_middleware
 
 
+def _validate_inbuf_memory_budget(value):
+    """Validate the ``inbuf_memory_budget`` argument of ``create_server``.
+
+    ``None`` disables budgeting.  Otherwise a non-negative integer (but not a
+    boolean, which is an ``int`` subclass) is required.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            "inbuf_memory_budget must be None or a non-negative integer, "
+            "got %r" % (value,)
+        )
+    if value < 0:
+        raise ValueError(
+            "inbuf_memory_budget must be None or a non-negative integer, "
+            "got %r" % (value,)
+        )
+    return value
+
+
 def create_server(
     application,
     map=None,
     _start=True,  # test shim
     _sock=None,  # test shim
     _dispatcher=None,  # test shim
+    inbuf_memory_budget=None,
     **kw,  # adjustments
 ):
     """
     if __name__ == '__main__':
         server = create_server(app)
         server.run()
+
+    ``inbuf_memory_budget``, when given as a non-negative integer, caps the
+    number of request-body bytes kept in memory by all listening addresses
+    opened by this call; every other call has its own independent budget.
     """
     if application is None:
         raise ValueError(
             'The "app" passed to ``create_server`` was ``None``.  You forgot '
             "to return a WSGI app within your application."
         )
+    inbuf_memory_budget = _validate_inbuf_memory_budget(inbuf_memory_budget)
     adj = Adjustments(**kw)
 
     if map is None:  # pragma: nocover
         map = {}
+
+    # A single budget shared by every server (and thus channel) created by
+    # this call, so that the listening addresses opened below share it.
+    inbuf_budget = (
+        None
+        if inbuf_memory_budget is None
+        else InbufMemoryBudget(inbuf_memory_budget)
+    )
 
     dispatcher = _dispatcher
     if dispatcher is None:
@@ -66,6 +102,7 @@ def create_server(
             dispatcher=dispatcher,
             adj=adj,
             sockinfo=sockinfo,
+            inbuf_budget=inbuf_budget,
         )
 
     effective_listen = []
@@ -83,6 +120,7 @@ def create_server(
                 dispatcher=dispatcher,
                 adj=adj,
                 sockinfo=sockinfo,
+                inbuf_budget=inbuf_budget,
             )
             effective_listen.append(
                 (last_serv.effective_host, last_serv.effective_port)
@@ -100,6 +138,7 @@ def create_server(
                 adj=adj,
                 bind_socket=False,
                 sockinfo=sockinfo,
+                inbuf_budget=inbuf_budget,
             )
             effective_listen.append(
                 (last_serv.effective_host, last_serv.effective_port)
@@ -114,6 +153,7 @@ def create_server(
                 adj=adj,
                 bind_socket=False,
                 sockinfo=sockinfo,
+                inbuf_budget=inbuf_budget,
             )
             effective_listen.append(
                 (last_serv.effective_host, last_serv.effective_port)
@@ -129,7 +169,9 @@ def create_server(
     # Return a class that has a utility function to print out the sockets it's
     # listening on, and has a .run() function. All of the TcpWSGIServers
     # registered themselves in the map above.
-    return MultiSocketServer(map, adj, effective_listen, dispatcher, log_info)
+    return MultiSocketServer(
+        map, adj, effective_listen, dispatcher, log_info, inbuf_budget
+    )
 
 
 # This class is only ever used if we have multiple listen sockets. It allows
@@ -145,12 +187,20 @@ class MultiSocketServer:
         effective_listen=None,
         dispatcher=None,
         log_info=None,
+        inbuf_budget=None,
     ):
         self.adj = adj
         self.map = map
         self.effective_listen = effective_listen
         self.task_dispatcher = dispatcher
         self.log_info = log_info
+        self.inbuf_budget = inbuf_budget
+
+    def inbuf_memory_used(self):
+        """Return the number of request-body bytes held in memory."""
+        if self.inbuf_budget is None:
+            return None
+        return self.inbuf_budget.used()
 
     def print_listen(self, format_str):  # pragma: nocover
         for l in self.effective_listen:
@@ -193,6 +243,7 @@ class BaseWSGIServer(wasyncore.dispatcher):
         adj=None,  # adjustments
         sockinfo=None,  # opaque object
         bind_socket=True,
+        inbuf_budget=None,
         **kw,
     ):
         if adj is None:
@@ -225,6 +276,8 @@ class BaseWSGIServer(wasyncore.dispatcher):
         self.socktype = sockinfo[1]
         self.application = application
         self.adj = adj
+        # Shared request body budget (None when budgeting is disabled).
+        self.inbuf_budget = inbuf_budget
         self.trigger = trigger.trigger(map)
         if dispatcher is None:
             dispatcher = ThreadedTaskDispatcher()
@@ -253,6 +306,16 @@ class BaseWSGIServer(wasyncore.dispatcher):
 
     def getsockname(self):
         raise NotImplementedError  # pragma: no cover
+
+    def inbuf_memory_used(self):
+        """Return the number of request-body bytes currently held in memory.
+
+        Returns ``None`` when the server was created without an
+        ``inbuf_memory_budget``.
+        """
+        if self.inbuf_budget is None:
+            return None
+        return self.inbuf_budget.used()
 
     def accept_connections(self):
         self.accepting = True
@@ -387,6 +450,8 @@ if hasattr(socket, "AF_UNIX"):
             dispatcher=None,  # dispatcher
             adj=None,  # adjustments
             sockinfo=None,  # opaque object
+            inbuf_budget=None,
+            bind_socket=True,
             **kw,
         ):
             if sockinfo is None:
@@ -400,6 +465,8 @@ if hasattr(socket, "AF_UNIX"):
                 dispatcher=dispatcher,
                 adj=adj,
                 sockinfo=sockinfo,
+                inbuf_budget=inbuf_budget,
+                bind_socket=bind_socket,
                 **kw,
             )
 

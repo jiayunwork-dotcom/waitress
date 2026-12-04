@@ -502,6 +502,57 @@ class TestHTTPChannel(unittest.TestCase):
         inst, sock, map = self._makeOneWithMap()
         self.assertFalse(inst.received(b""))
 
+    def test_received_drops_request_when_buffer_overflowed(self):
+        inst, sock, map = self._makeOneWithMap()
+        inst.server = DummyServer()
+
+        class OverflowParser(DummyParser):
+            def __init__(self, adj):
+                self.closed = False
+
+            def buffer_overflowed(self):
+                return True
+
+        inst.parser_class = OverflowParser
+        inst.received(b"GET / HTTP/1.1\r\n\r\n")
+        self.assertListEqual(inst.server.tasks, [inst])
+        self.assertEqual(len(inst.requests), 1)
+        # The application never sees this request; it becomes a server error.
+        from waitress.utilities import InternalServerError
+
+        self.assertIsInstance(inst.requests[0].error, InternalServerError)
+
+    def test_new_parser_uses_budget(self):
+        from waitress.buffers import InbufMemoryBudget
+
+        inst, sock, map = self._makeOneWithMap()
+        budget = InbufMemoryBudget(100)
+        inst.inbuf_budget = budget
+        captured = {}
+
+        class Parser:
+            def __init__(self, adj, inbuf_budget=None):
+                captured["budget"] = inbuf_budget
+                captured["adj"] = adj
+
+        inst.parser_class = Parser
+        inst._new_parser()
+        self.assertIs(captured["budget"], budget)
+        self.assertIs(captured["adj"], inst.adj)
+
+    def test_new_parser_without_budget(self):
+        inst, sock, map = self._makeOneWithMap()
+        inst.inbuf_budget = None
+        captured = {}
+
+        class Parser:
+            def __init__(self, adj):
+                captured["called"] = True
+
+        inst.parser_class = Parser
+        inst._new_parser()
+        self.assertTrue(captured["called"])
+
     def test_received_preq_not_completed(self):
         inst, sock, map = self._makeOneWithMap()
         inst.server = DummyServer()

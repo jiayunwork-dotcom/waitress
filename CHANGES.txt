@@ -1,6 +1,19 @@
-3.0.2 (2024-11-16)
+3.1.0 (unreleased)
 ------------------
 
+Features
+~~~~~~~~
+
+- Added the ``inbuf_memory_budget`` argument to ``create_server`` and
+  ``serve``.  It bounds how many request-body bytes all listening addresses
+  opened by one call may keep in memory at once; bodies that do not fit are
+  stored in temporary files and still delivered in full.  Servers created with
+  a budget expose ``inbuf_memory_used()``, which returns the current number of
+  in-memory request-body bytes (or ``None`` when no budget was configured).
+
+
+3.0.2 (2024-11-16)
+------------------
 Security
 ~~~~~~~~
 

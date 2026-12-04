@@ -69,14 +69,20 @@ class HTTPRequestParser:
     # Other attributes: first_line, header, headers, command, uri, version,
     # path, query, fragment
 
-    def __init__(self, adj):
+    def __init__(self, adj, inbuf_budget=None):
         """
         adj is an Adjustments object.
+
+        ``inbuf_budget`` is an optional
+        :class:`waitress.buffers.InbufMemoryBudget` shared by every request
+        received by one server; body buffers created by this parser hold their
+        in-memory bytes against it.
         """
         # headers is a mapping containing keys translated to uppercase
         # with dashes turned into underscores.
         self.headers = {}
         self.adj = adj
+        self.inbuf_budget = inbuf_budget
 
     def received(self, data):
         """
@@ -197,6 +203,19 @@ class HTTPRequestParser:
 
             return consumed
 
+    def buffer_overflowed(self):
+        """Return True when the body of this request can not be stored.
+
+        This is the case when the body has grown beyond what the server is
+        willing to hold in memory and it can not be moved to a temporary file.
+        """
+        body_rcv = self.body_rcv
+
+        if body_rcv is not None and not self.error:
+            return body_rcv.getbuf().overflow_failed
+
+        return False
+
     def parse_header(self, header_plus):
         """
         Parses the header_plus block of text (the headers plus the
@@ -305,7 +324,9 @@ class HTTPRequestParser:
 
             if encodings and encodings[-1] == "chunked":
                 self.chunked = True
-                buf = OverflowableBuffer(self.adj.inbuf_overflow)
+                buf = OverflowableBuffer(
+                    self.adj.inbuf_overflow, budget=self.inbuf_budget
+                )
                 self.body_rcv = ChunkedReceiver(buf)
             elif encodings:  # pragma: nocover
                 raise TransferEncodingNotImplemented(
@@ -328,7 +349,9 @@ class HTTPRequestParser:
             self.content_length = cl
 
             if cl > 0:
-                buf = OverflowableBuffer(self.adj.inbuf_overflow)
+                buf = OverflowableBuffer(
+                    self.adj.inbuf_overflow, budget=self.inbuf_budget
+                )
                 self.body_rcv = FixedStreamReceiver(cl, buf)
 
     def get_body_stream(self):

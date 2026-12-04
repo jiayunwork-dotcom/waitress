@@ -268,6 +268,124 @@ class TestWSGIServer(unittest.TestCase):
         self.assertNotEqual(Adjustments.port, 1234)
         self.assertEqual(self.inst.adj.port, 1234)
 
+    def test_inbuf_memory_used_omitted_returns_None(self):
+        inst = self._makeOne(_start=False, map={})
+        self.assertIsNone(inst.inbuf_memory_used())
+
+    def test_inbuf_memory_used_None_returns_None(self):
+        from waitress.server import create_server
+
+        self.inst = create_server(
+            dummy_app,
+            host="127.0.0.1",
+            port=0,
+            _start=False,
+            map={},
+            _dispatcher=DummyTaskDispatcher(),
+            inbuf_memory_budget=None,
+        )
+        self.assertIsNone(self.inst.inbuf_memory_used())
+
+    def test_inbuf_memory_used_with_budget(self):
+        from waitress.server import create_server
+
+        self.inst = create_server(
+            dummy_app,
+            host="127.0.0.1",
+            port=0,
+            _start=False,
+            map={},
+            _dispatcher=DummyTaskDispatcher(),
+            inbuf_memory_budget=100,
+        )
+        self.assertEqual(self.inst.inbuf_memory_used(), 0)
+        self.assertEqual(self.inst.inbuf_budget.capacity, 100)
+
+    def test_inbuf_memory_budget_negative_raises(self):
+        from waitress.server import create_server
+
+        self.inst = None
+        with self.assertRaises(ValueError):
+            create_server(
+                dummy_app,
+                host="127.0.0.1",
+                port=0,
+                _start=False,
+                map={},
+                _dispatcher=DummyTaskDispatcher(),
+                inbuf_memory_budget=-1,
+            )
+
+    def test_inbuf_memory_budget_bool_raises(self):
+        from waitress.server import create_server
+
+        self.inst = None
+        for value in (True, False):
+            with self.assertRaises(ValueError):
+                create_server(
+                    dummy_app,
+                    host="127.0.0.1",
+                    port=0,
+                    _start=False,
+                    map={},
+                    _dispatcher=DummyTaskDispatcher(),
+                    inbuf_memory_budget=value,
+                )
+
+    def test_inbuf_memory_budget_invalid_type_raises(self):
+        from waitress.server import create_server
+
+        self.inst = None
+        for value in ("10", 1.5, [], object()):
+            with self.assertRaises(ValueError):
+                create_server(
+                    dummy_app,
+                    host="127.0.0.1",
+                    port=0,
+                    _start=False,
+                    map={},
+                    _dispatcher=DummyTaskDispatcher(),
+                    inbuf_memory_budget=value,
+                )
+
+    def test_inbuf_memory_budget_zero_allowed(self):
+        from waitress.server import create_server
+
+        self.inst = create_server(
+            dummy_app,
+            host="127.0.0.1",
+            port=0,
+            _start=False,
+            map={},
+            _dispatcher=DummyTaskDispatcher(),
+            inbuf_memory_budget=0,
+        )
+        self.assertEqual(self.inst.inbuf_memory_used(), 0)
+
+    def test_multiple_listen_share_budget(self):
+        from waitress.server import create_server
+
+        self.inst = create_server(
+            dummy_app,
+            listen="127.0.0.1:0 127.0.0.1:0",
+            _start=False,
+            map={},
+            _dispatcher=DummyTaskDispatcher(),
+            inbuf_memory_budget=100,
+        )
+        try:
+            servers = [
+                obj
+                for obj in self.inst.map.values()
+                if hasattr(obj, "inbuf_budget")
+            ]
+            self.assertGreaterEqual(len(servers), 2)
+            budgets = {id(obj.inbuf_budget) for obj in servers}
+            self.assertEqual(len(budgets), 1)
+        finally:
+            self.inst.close()
+            self.inst = None
+
     def test_create_with_one_tcp_socket(self):
         from waitress.server import TcpWSGIServer
 

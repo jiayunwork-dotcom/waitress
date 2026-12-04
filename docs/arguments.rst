@@ -243,6 +243,26 @@ inbuf_overflow
 
     Default: ``524288`` (512K)
 
+inbuf_memory_budget
+    The maximum number of request-body bytes Waitress may keep in memory at
+    once.  This is a ``create_server``/``serve`` argument rather than a
+    regular adjustment; it caps the in-memory request-body buffers of all
+    listening addresses opened by one call (each call has an independent
+    budget).  When omitted or ``None`` request handling is unchanged and
+    ``server.inbuf_memory_used()`` returns ``None``.  Otherwise it must be a
+    non-negative integer; booleans and other values raise ``ValueError``.
+
+    Only bytes still held in Waitress' in-memory body buffers are counted.
+    Chunked request bodies are counted by their decoded size; headers, chunk
+    boundaries and temporary files are not.  A body that does not fit is
+    moved to a temporary file and is still delivered in full.  Once handed to
+    the application, ``wsgi.input`` keeps its storage and read position until
+    the response finishes.
+
+    Default: ``None`` (disabled)
+
+    .. versionadded:: 3.1
+
 connection_limit
     Stop creating new channels if too many are already active (integer).
     Each channel consumes at least one file descriptor,

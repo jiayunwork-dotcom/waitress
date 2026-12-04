@@ -43,6 +43,51 @@ class TestHTTPRequestParser(unittest.TestCase):
         result = self.parser.get_body_stream()
         self.assertEqual(result.getvalue(), b"")
 
+    def test_inbuf_budget_passed_to_fixed_receiver(self):
+        from waitress.buffers import InbufMemoryBudget
+
+        budget = InbufMemoryBudget(100)
+        parser = HTTPRequestParser(Adjustments(), inbuf_budget=budget)
+        parser.received(b"GET /foobar HTTP/1.1\r\nContent-Length: 6\r\n\r\n")
+        parser.received(b"Hello.")
+        buf = parser.body_rcv.getbuf()
+        self.assertIs(buf.budget, budget)
+        self.assertEqual(parser.get_body_stream().getvalue(), b"Hello.")
+
+    def test_inbuf_budget_passed_to_chunked_receiver(self):
+        from waitress.buffers import InbufMemoryBudget
+
+        budget = InbufMemoryBudget(100)
+        parser = HTTPRequestParser(Adjustments(), inbuf_budget=budget)
+        parser.received(
+            b"GET /foobar HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+        )
+        parser.received(b"5\r\nHello\r\n0\r\n\r\n")
+        buf = parser.body_rcv.getbuf()
+        self.assertIs(buf.budget, budget)
+        self.assertEqual(parser.get_body_stream().getvalue(), b"Hello")
+
+    def test_buffer_overflowed_false_without_body(self):
+        self.assertFalse(self.parser.buffer_overflowed())
+
+    def test_buffer_overflowed_false_with_body(self):
+        from waitress.buffers import InbufMemoryBudget
+
+        parser = HTTPRequestParser(
+            Adjustments(), inbuf_budget=InbufMemoryBudget(100)
+        )
+        parser.received(b"GET / HTTP/1.1\r\nContent-Length: 2\r\n\r\nab")
+        self.assertFalse(parser.buffer_overflowed())
+
+    def test_buffer_overflowed_true(self):
+        from waitress.buffers import InbufMemoryBudget
+
+        parser = HTTPRequestParser(
+            Adjustments(), inbuf_budget=InbufMemoryBudget(100)
+        )
+        parser.received(b"GET / HTTP/1.1\r\nContent-Length: 2\r\n\r\n")
+        parser.body_rcv.getbuf().overflow_failed = True
+        self.assertTrue(parser.buffer_overflowed())
     def test_get_body_stream_nonNone(self):
         body_rcv = DummyBodyStream()
         self.parser.body_rcv = body_rcv

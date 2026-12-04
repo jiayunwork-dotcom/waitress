@@ -493,6 +493,166 @@ class TestOverflowableBuffer(unittest.TestCase):
         self.buffers_to_close.remove(inst)
 
 
+class TestInbufMemoryBudget(unittest.TestCase):
+    def _makeOne(self, capacity=100):
+        from waitress.buffers import InbufMemoryBudget
+
+        return InbufMemoryBudget(capacity)
+
+    def test_used_initially_zero(self):
+        inst = self._makeOne()
+        self.assertEqual(inst.used(), 0)
+
+    def test_try_grow_within_capacity(self):
+        inst = self._makeOne(10)
+        self.assertTrue(inst.try_grow(5))
+        self.assertEqual(inst.used(), 5)
+        self.assertTrue(inst.try_grow(5))
+        self.assertEqual(inst.used(), 10)
+
+    def test_try_grow_over_capacity(self):
+        inst = self._makeOne(10)
+        self.assertTrue(inst.try_grow(5))
+        self.assertFalse(inst.try_grow(6))
+        self.assertEqual(inst.used(), 5)
+
+    def test_release(self):
+        inst = self._makeOne(10)
+        inst.try_grow(5)
+        inst.release(5)
+        self.assertEqual(inst.used(), 0)
+
+
+class TestBudgetedOverflowableBuffer(unittest.TestCase):
+    def _makeOne(self, overflow=1000, capacity=100, budget=None):
+        from waitress.buffers import InbufMemoryBudget, OverflowableBuffer
+
+        if budget is None:
+            budget = InbufMemoryBudget(capacity)
+        self.budget = budget
+        buf = OverflowableBuffer(overflow, budget=budget)
+        self.buffers_to_close.append(buf)
+        return buf
+
+    def setUp(self):
+        self.buffers_to_close = []
+
+    def tearDown(self):
+        for buf in self.buffers_to_close:
+            buf.close()
+
+    def test_small_body_stays_in_memory(self):
+        inst = self._makeOne(overflow=1000, capacity=500)
+        inst.append(b"a" * 400)
+        # Materialise the body (as handing it to the application does).
+        self.assertEqual(inst.getfile().read(), b"a" * 400)
+        self.assertFalse(inst.overflowed)
+        self.assertEqual(self.budget.used(), 400)
+
+    def test_exceed_overflow_uses_file(self):
+        from waitress.buffers import TempfileBasedBuffer
+
+        inst = self._makeOne(overflow=10, capacity=1000)
+        inst.append(b"a" * 20)
+        inst.getfile()
+        self.assertTrue(inst.overflowed)
+        self.assertIsInstance(inst.buf, TempfileBasedBuffer)
+        self.assertEqual(self.budget.used(), 0)
+        self.assertEqual(inst.get(), b"a" * 20)
+
+    def test_budget_exhausted_uses_file(self):
+        from waitress.buffers import InbufMemoryBudget, TempfileBasedBuffer
+
+        shared = InbufMemoryBudget(10)
+        first = self._makeOne(overflow=1000, budget=shared)
+        first.append(b"a" * 10)
+        self.assertEqual(shared.used(), 10)
+        second = self._makeOne(overflow=1000, budget=shared)
+        second.append(b"b" * 5)
+        self.assertTrue(second.overflowed)
+        self.assertIsInstance(second.buf, TempfileBasedBuffer)
+        self.assertEqual(shared.used(), 10)
+        # Both bodies are delivered in full.
+        self.assertEqual(first.get(), b"a" * 10)
+        self.assertEqual(second.get(), b"b" * 5)
+
+    def test_body_kept_when_it_is_only_one_and_fits(self):
+        inst = self._makeOne(overflow=1000, capacity=100)
+        inst.append(b"a" * 100)
+        inst.getfile()
+        self.assertFalse(inst.overflowed)
+        self.assertEqual(self.budget.used(), 100)
+
+    def test_close_releases_budget(self):
+        inst = self._makeOne(overflow=1000, capacity=100)
+        inst.append(b"a" * 50)
+        self.assertEqual(self.budget.used(), 50)
+        inst.close()
+        self.buffers_to_close.remove(inst)
+        self.assertEqual(self.budget.used(), 0)
+
+    def test_skip_releases_budget(self):
+        inst = self._makeOne(overflow=1000, capacity=100)
+        inst.append(b"a" * 50)
+        inst.skip(50)
+        self.assertEqual(self.budget.used(), 0)
+
+    def test_get_with_skip_releases_budget(self):
+        inst = self._makeOne(overflow=1000, capacity=100)
+        inst.append(b"a" * 50)
+        inst.get(-1, skip=True)
+        self.assertEqual(self.budget.used(), 0)
+
+    def test_getfile_pins_buffer(self):
+        from waitress.buffers import InbufMemoryBudget
+
+        shared = InbufMemoryBudget(10)
+        inst = self._makeOne(overflow=1000, budget=shared)
+        inst.append(b"a" * 6)
+        f = inst.getfile()
+        self.assertTrue(inst._pinned)
+        # Another request overflows and the pinned buffer is not touched.
+        other = self._makeOne(overflow=1000, budget=shared)
+        other.append(b"b" * 8)
+        self.assertTrue(other.overflowed)
+        self.assertFalse(inst.overflowed)
+        self.assertEqual(f.read(), b"a" * 6)
+        self.assertEqual(shared.used(), 6)
+
+    def test_tmpfile_creation_failure_marks_overflow_failed(self):
+        from waitress import buffers
+
+        inst = self._makeOne(overflow=10, capacity=1000)
+        inst.append(b"a" * 20)
+        original = buffers.TempfileBasedBuffer
+
+        def boom(*args):
+            raise OSError("no space")
+
+        buffers.TempfileBasedBuffer = boom
+        try:
+            inst.getfile()
+        finally:
+            buffers.TempfileBasedBuffer = original
+        self.assertTrue(inst.overflow_failed)
+
+    def test_tmpfile_write_failure_marks_overflow_failed(self):
+        inst = self._makeOne(overflow=1000, capacity=10)
+
+        class FailingFile:
+            def append(self, s):
+                raise OSError("no space")
+
+            def close(self):
+                pass
+
+        inst.buf = FailingFile()
+        inst.overflowed = True
+        inst.append(b"a" * 10)
+        self.assertTrue(inst.overflow_failed)
+        self.assertEqual(inst.budget.used(), 0)
+
+
 class KindaFilelike:
     def __init__(self, bytes, close=None, tellresults=None):
         self.bytes = bytes

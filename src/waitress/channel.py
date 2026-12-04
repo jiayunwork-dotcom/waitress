@@ -59,6 +59,8 @@ class HTTPChannel(wasyncore.dispatcher):
         self.outbufs = [OverflowableBuffer(adj.outbuf_overflow)]
         self.creation_time = self.last_activity = time.time()
         self.sendbuf_len = sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
+        # Shared request body budget of the server serving this channel.
+        self.inbuf_budget = getattr(server, "inbuf_budget", None)
 
         # requests_lock used to push/pop requests and modify the request that is
         # currently being created
@@ -151,6 +153,17 @@ class HTTPChannel(wasyncore.dispatcher):
             or self.total_outbufs_len
         )
 
+    def _new_parser(self):
+        if self.inbuf_budget is None:
+            return self.parser_class(self.adj)
+        return self.parser_class(self.adj, inbuf_budget=self.inbuf_budget)
+
+    @staticmethod
+    def _parser_overflowed(request):
+        """Return True when ``request`` keeps no complete body in storage."""
+        overflowed = getattr(request, "buffer_overflowed", None)
+        return overflowed() if overflowed is not None else False
+
     def handle_read(self):
         try:
             data = self.recv(self.adj.recv_bytes)
@@ -207,7 +220,7 @@ class HTTPChannel(wasyncore.dispatcher):
 
             while data:
                 if self.request is None:
-                    self.request = self.parser_class(self.adj)
+                    self.request = self._new_parser()
                 n = self.request.received(data)
 
                 # if there are requests queued, we can not send the continue
@@ -224,6 +237,15 @@ class HTTPChannel(wasyncore.dispatcher):
                 if self.request.completed:
                     # The request (with the body) is ready to use.
                     self.sent_continue = False
+
+                    if self._parser_overflowed(self.request):
+                        # The body could not be stored completely (a temporary
+                        # file could not be created or written to).  Never hand
+                        # this request to the application; answer with a server
+                        # error instead.
+                        self.request.error = InternalServerError(
+                            "The request body could not be stored"
+                        )
 
                     if not self.request.empty:
                         self.requests.append(self.request)
@@ -316,6 +338,18 @@ class HTTPChannel(wasyncore.dispatcher):
             self.total_outbufs_len = 0
             self.connected = False
             self.outbuf_lock.notify()
+        # Release the body of the request being received (nothing will read
+        # it) as well as the bodies of requests that have not been handed to a
+        # task yet.  The body of the request currently being serviced is owned
+        # by its task and is closed by it once it is done, so the application
+        # keeps a usable ``wsgi.input`` even if the connection is gone.
+        with self.requests_lock:
+            request = self.request
+            self.request = None
+            if request is not None and request not in self.requests:
+                request.close()
+            for request in self.requests[1:]:
+                request.close()
         wasyncore.dispatcher.close(self)
 
     def add_channel(self, map=None):
@@ -443,7 +477,7 @@ class HTTPChannel(wasyncore.dispatcher):
                     body = "The server encountered an unexpected internal server error"
                 req_version = request.version
                 req_headers = request.headers
-                err_request = self.parser_class(self.adj)
+                err_request = self._new_parser()
                 err_request.error = InternalServerError(body)
                 # copy some original request attributes to fulfill
                 # HTTP 1.1 requirements
@@ -518,4 +552,11 @@ class HTTPChannel(wasyncore.dispatcher):
         self.will_close = True
         self.connected = False
         self.last_activity = time.time()
+        request = self.request
+        self.request = None
+        if request is not None:
+            request.close()
+        for request in self.requests:
+            if request is not None:
+                request.close()
         self.requests = []
