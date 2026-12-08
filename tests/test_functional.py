@@ -1296,6 +1296,61 @@ class InternalServerErrorTestsWithTraceback:
             self.assertRaises(ConnectionClosed, read_http, fp)
 
 
+class ReplaceErrorTests:
+    """Exercise the replacement-error-page fixture over a real server process."""
+
+    def setUp(self):
+        from tests.fixtureapps import replace_error
+
+        self.start_subprocess(replace_error.app)
+
+    def tearDown(self):
+        self.stop_subprocess()
+
+    def test_before_write_replaces_response_and_keeps_connection(self):
+        from tests.fixtureapps.replace_error import ERROR_BODY
+
+        to_send = b"GET /before_write HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        self.connect()
+        self.sock.send(to_send)
+        with self.sock.makefile("rb", 0) as fp:
+            line, headers, response_body = read_http(fp)
+            self.assertline(line, "500", "Internal Server Error", "HTTP/1.1")
+            self.assertEqual(headers.get("content-type"), "text/plain; charset=utf-8")
+            self.assertEqual(int(headers["content-length"]), len(ERROR_BODY))
+            self.assertEqual(response_body, ERROR_BODY)
+            # The replacement carries a Content-Length and no Connection:
+            # close, so the same connection serves the next request in order.
+            self.assertNotIn("connection", headers)
+
+            self.sock.send(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            line, headers, response_body = read_http(fp)
+            self.assertline(line, "200", "OK", "HTTP/1.1")
+            self.assertEqual(response_body, b"replace-error fixture ok\n")
+
+    def test_write_callback_replacement_pattern_is_served(self):
+        # The /write_callback route streams one segment before failing.  On a
+        # loopback socket the first bytes usually reach the client before the
+        # handler runs, in which case Waitress correctly re-raises and closes;
+        # this test only pins the documented route to a valid HTTP exchange
+        # when the replacement is the outcome, and never a mixed response.
+        to_send = b"GET /write_callback HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        self.connect()
+        self.sock.send(to_send)
+        with self.sock.makefile("rb", 0) as fp:
+            line, headers, response_body = read_http(fp)
+            status = line.split()[1]
+            self.assertIn(status, (b"200", b"500"))
+            if status == b"500":
+                from tests.fixtureapps.replace_error import ERROR_BODY
+
+                self.assertEqual(response_body, ERROR_BODY)
+            else:
+                # The original Content-Length: 20 response may carry only the
+                # first ten bytes before the failure forces the close.
+                self.assertEqual(headers.get("content-length"), "20")
+
+
 class FileWrapperTests:
     def setUp(self):
         from tests.fixtureapps import filewrapper
@@ -1571,6 +1626,10 @@ class TcpInternalServerErrorTestsWithTraceback(
     pass
 
 
+class TcpReplaceErrorTests(ReplaceErrorTests, TcpTests, unittest.TestCase):
+    pass
+
+
 class TcpFileWrapperTests(FileWrapperTests, TcpTests, unittest.TestCase):
     pass
 
@@ -1639,6 +1698,9 @@ if hasattr(socket, "AF_UNIX"):
     class UnixInternalServerErrorTestsWithTraceback(
         InternalServerErrorTestsWithTraceback, UnixTests, unittest.TestCase
     ):
+        pass
+
+    class UnixReplaceErrorTests(ReplaceErrorTests, UnixTests, unittest.TestCase):
         pass
 
     class UnixFileWrapperTests(FileWrapperTests, UnixTests, unittest.TestCase):

@@ -146,6 +146,24 @@ class FileBasedBuffer:
             self.file.close()
         self.remain = 0
 
+    def truncate_remaining(self, keep):
+        """Keep only the first ``keep`` bytes of the not-yet-consumed data.
+
+        The file position is assumed to be at the consumption frontier (the
+        number of bytes already skipped from the front).  This is used when
+        a response that only ever had data queued (never sent) is revoked
+        so that a replacement response can take its place.
+        """
+        if keep < 0 or keep > self.remain:
+            raise ValueError(
+                "Can't truncate %d remaining bytes to %d" % (self.remain, keep)
+            )
+        file = self.file
+        frontier = file.tell()
+        file.truncate(frontier + keep)
+        file.seek(frontier)
+        self.remain = keep
+
 
 class TempfileBasedBuffer(FileBasedBuffer):
     def __init__(self, from_buffer=None):
@@ -489,3 +507,22 @@ class OverflowableBuffer:
             close = getattr(buf, "close", None)
             if close is not None:
                 close()
+
+    def truncate(self, keep):
+        """Discard all but the first ``keep`` currently-unsent bytes.
+
+        Unlike :meth:`skip`, this removes bytes from the tail of the queued
+        data rather than consuming bytes from the front.  It is only used
+        while revoking a response whose bytes have never reached the socket,
+        so the caller holds the channel's outbuf lock and no flush is in
+        progress.
+        """
+        if keep < 0 or keep > self.__len__():
+            raise ValueError(
+                "Can't truncate buffer of %d bytes to %d" % (self.__len__(), keep)
+            )
+        buf = self.buf
+        if buf is None:
+            self.strbuf = self.strbuf[:keep]
+            return
+        buf.truncate_remaining(keep)

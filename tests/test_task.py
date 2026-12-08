@@ -1,4 +1,5 @@
 import io
+import sys
 import unittest
 
 
@@ -449,14 +450,59 @@ class TestWSGITask(unittest.TestCase):
         self.assertNotIn(("a", "b"), inst.response_headers)
 
     def test_execute_app_calls_start_response_w_excinf_headers_written(self):
+        # ``wrote_header`` means the header was queued, not that it reached
+        # the socket.  Once a positive socket send happened the original
+        # exception must be re-raised even if only part of the status line
+        # went out.
         def app(environ, start_response):
             start_response("200 OK", [], [ValueError, ValueError(), None])
 
         inst = self._makeOne()
         inst.complete = True
         inst.wrote_header = True
+        inst.channel.response_sent = True
         inst.channel.server.application = app
         self.assertRaises(ValueError, inst.execute)
+
+    def test_execute_app_calls_start_response_w_excinf_headers_queued_but_not_sent(
+        self,
+    ):
+        # The header (and possibly body) may already be queued in the channel
+        # outbufs while no socket send returned a positive number; the
+        # replacement must then be accepted and the old headers dropped.
+        def app(environ, start_response):
+            write = start_response(
+                "200 OK", [("Content-Length", "3"), ("X-Old", "yes")]
+            )
+            write(b"abc")
+            try:
+                raise RuntimeError("next chunk failed")
+            except RuntimeError:
+                write = start_response(
+                    "500 Internal Server Error",
+                    [("Content-Length", "2"), ("X-New", "yes")],
+                    sys.exc_info(),
+                )
+                write(b"ok")
+                return []
+
+        inst = self._makeOne()
+        inst.version = "1.1"
+        inst.request.headers["CONNECTION"] = "keep-alive"
+        inst.channel.server.application = app
+        inst.execute()
+        self.assertEqual(inst.status, "500 Internal Server Error")
+        self.assertEqual(inst.content_length, 2)
+        self.assertFalse(inst.chunked_response)
+        self.assertFalse(inst.close_on_finish)
+        self.assertNotIn(("X-Old", "yes"), inst.response_headers)
+        self.assertIn(("X-New", "yes"), inst.response_headers)
+        # Only the replacement response was ever handed to the channel double.
+        self.assertIn(b"HTTP/1.1 500 Internal Server Error", inst.channel.written)
+        self.assertIn(b"X-New: yes", inst.channel.written)
+        self.assertNotIn(b"X-Old", inst.channel.written)
+        self.assertNotIn(b"HTTP/1.1 200 OK", inst.channel.written)
+        self.assertTrue(inst.channel.written.endswith(b"ok"))
 
     def test_execute_bad_header_key(self):
         def app(environ, start_response):
@@ -971,6 +1017,23 @@ class DummyChannel:
         self.server = server
         self.written = b""
         self.otherdata = []
+        # Test double for the socket-send boundary.  When False (default)
+        # queued output is treated as not having reached the socket; a test
+        # that wants to model a positive send sets this to True.
+        self.response_sent = False
+
+    def mark_response_start(self, task):
+        task.response_start_pos = 0
+        task._dummy_queue_start = len(self.written)
+
+    def revoke_response_output(self, task):
+        if self.response_sent:
+            return False
+        # Drop the bytes queued for the revoked response (the real channel
+        # removes the corresponding outbuf suffix).
+        start = getattr(task, "_dummy_queue_start", len(self.written))
+        self.written = self.written[:start]
+        return True
 
     def write_soon(self, data):
         if isinstance(data, bytes):

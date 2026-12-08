@@ -11,6 +11,25 @@ Features
   a budget expose ``inbuf_memory_used()``, which returns the current number of
   in-memory request-body bytes (or ``None`` when no budget was configured).
 
+Bug fixes
+~~~~~~~~~
+
+- ``start_response(status, headers, exc_info=...)`` can now replace a
+  response whose headers and body were already queued in the channel output
+  buffers as long as no byte of that response has actually been written to
+  the socket (a positive ``send`` result); a ``send`` returning zero does not
+  count.  When the replacement is accepted the old queued response is removed
+  wholesale, its queued capacity is released and any temporary files or file
+  wrappers it used are closed, so the client receives only the replacement
+  response framed according to the new status/headers.  If any response byte
+  was sent (even part of the status line) the original exception from
+  ``exc_info`` is re-raised and the connection is closed as before.  The same
+  socket-send boundary governs the default 500 error page produced for
+  uncaught application exceptions: zero bytes sent discards the queued
+  response and sends the configured error page; any byte sent keeps the
+  existing close-connection behavior.  Responses of earlier pipelined
+  requests on the same connection remain complete and ordered.
+
 
 3.0.2 (2024-11-16)
 ------------------

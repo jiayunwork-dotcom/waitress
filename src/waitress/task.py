@@ -149,12 +149,17 @@ class Task:
     logged_write_no_body = False
     complete = False
     chunked_response = False
+    # Position in the channel's monotonic output stream of this response's
+    # first queued byte (see HTTPChannel.mark_response_start).  ``None``
+    # means no response header has been queued yet.
+    response_start_pos = None
     logger = logger
 
     def __init__(self, channel, request):
         self.channel = channel
         self.request = request
         self.response_headers = []
+        self.response_start_pos = None
         version = request.version
         if version not in ("1.0", "1.1"):
             # fall back to a version we support.
@@ -292,6 +297,24 @@ class Task:
 
         self.response_headers = response_headers
 
+    def reset_response_state(self):
+        """Reset all per-response framing state after a replacement is accepted.
+
+        The old response's queued output has already been revoked by the
+        channel (and its capacity and temporary storage released), so the new
+        ``start_response`` call must build and frame a brand new response
+        according to its own status, Content-Length and chunked rules.
+        """
+        self.response_headers = []
+        self.content_length = None
+        self.content_bytes_written = 0
+        self.chunked_response = False
+        self.wrote_header = False
+        self.logged_write_excess = False
+        self.logged_write_no_body = False
+        self.close_on_finish = False
+        self.response_start_pos = None
+
     def start(self):
         self.start_time = time.time()
 
@@ -308,6 +331,10 @@ class Task:
         channel = self.channel
         if not self.wrote_header:
             rh = self.build_response_header()
+            # Record the FIFO output position of this response before the
+            # header is queued; the channel uses it to tell whether the
+            # response has actually reached the socket.
+            channel.mark_response_start(self)
             channel.write_soon(rh)
             self.wrote_header = True
 
@@ -374,15 +401,22 @@ class WSGITask(Task):
                 )
             if exc_info:
                 try:
-                    if self.wrote_header:
-                        # higher levels will catch and handle raised exception:
+                    if not self.channel.revoke_response_output(self):
+                        # The response has already sent at least one byte to
+                        # the socket (even only part of the status line).
+                        # Per PEP 3333 the original exception must be raised
+                        # and no replacement response may be queued.  Higher
+                        # levels catch and handle the raised exception:
                         # 1. "service" method in task.py
                         # 2. "service" method in channel.py
                         # 3. "handler_thread" method in task.py
                         raise exc_info[1]
-                    else:
-                        # As per WSGI spec existing headers must be cleared
-                        self.response_headers = []
+                    # No byte of the old response reached the socket: the
+                    # channel revoked its queued output and released the
+                    # capacity and any temporary files.  Reset every
+                    # framing field so the replacement is built entirely
+                    # from the new status and headers.
+                    self.reset_response_state()
                 finally:
                     exc_info = None
 

@@ -708,7 +708,13 @@ class TestHTTPChannel(unittest.TestCase):
         inst.server = DummyServer()
         request = DummyRequest()
         inst.requests = [request]
-        inst.task_class = DummyTaskClass(ValueError)
+        task_factory = DummyTaskClass(ValueError)
+        # Model a response whose first byte already reached the socket
+        # (positive send past the response start), even though the task's
+        # service then raises.
+        task_factory.response_start_pos = 0
+        inst.out_bytes_sent = 1
+        inst.task_class = task_factory
         inst.error_task_class = DummyTaskClass()
         inst.logger = DummyLogger()
         inst.service()

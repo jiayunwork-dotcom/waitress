@@ -48,6 +48,15 @@ class HTTPChannel(wasyncore.dispatcher):
     sent_continue = False  # used as a latch after sending 100 continue
     total_outbufs_len = 0  # total bytes ready to send
     current_outbuf_count = 0  # total bytes written to current outbuf
+    # Monotonic accounting of the logical output byte stream.  ``out_bytes_appended``
+    # counts every byte queued in the outbufs (including 100-Continue and
+    # file wrappers) and ``out_bytes_sent`` counts bytes for which
+    # ``socket.send`` returned a positive number.  A send returning zero
+    # (EAGAIN) does not advance ``out_bytes_sent``.  The pair gives an exact
+    # FIFO boundary for deciding whether a particular response has already
+    # reached the socket.
+    out_bytes_appended = 0
+    out_bytes_sent = 0
 
     #
     # ASYNCHRONOUS METHODS (including __init__)
@@ -61,6 +70,10 @@ class HTTPChannel(wasyncore.dispatcher):
         self.sendbuf_len = sock.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
         # Shared request body budget of the server serving this channel.
         self.inbuf_budget = getattr(server, "inbuf_budget", None)
+
+        # Per-channel monotonic output accounting (see class attributes).
+        self.out_bytes_appended = 0
+        self.out_bytes_sent = 0
 
         # requests_lock used to push/pop requests and modify the request that is
         # currently being created
@@ -195,6 +208,7 @@ class HTTPChannel(wasyncore.dispatcher):
             self.outbufs[-1].append(outbuf_payload)
             self.current_outbuf_count += num_bytes
             self.total_outbufs_len += num_bytes
+            self.out_bytes_appended += num_bytes
             self.sent_continue = True
             self._flush_some()
         self.request.completed = False
@@ -298,6 +312,7 @@ class HTTPChannel(wasyncore.dispatcher):
                     outbuflen -= num_sent
                     sent += num_sent
                     self.total_outbufs_len -= num_sent
+                    self.out_bytes_sent += num_sent
                 else:
                     # failed to write anything, break out entirely
                     dobreak = True
@@ -408,6 +423,7 @@ class HTTPChannel(wasyncore.dispatcher):
                     self.outbufs[-1].append(data)
                     self.current_outbuf_count += num_bytes
                 self.total_outbufs_len += num_bytes
+                self.out_bytes_appended += num_bytes
 
                 if self.total_outbufs_len >= self.adj.send_bytes:
                     (flushed, exception) = self._flush_exception(
@@ -448,6 +464,117 @@ class HTTPChannel(wasyncore.dispatcher):
                     self.server.pull_trigger()
                     self.outbuf_lock.wait()
 
+    def mark_response_start(self, task):
+        """Record the output-stream position at which ``task``'s response begins.
+
+        Called by the task immediately before its response header is queued.
+        The recorded position is compared with ``out_bytes_sent`` while the
+        outbuf lock is held to decide whether any byte of the response has
+        actually been written to the socket.
+        """
+        with self.outbuf_lock:
+            task.response_start_pos = self.out_bytes_appended
+
+    def revoke_response_output(self, task):
+        """Revoke the queued output of the response currently owned by ``task``.
+
+        This implements the replacement boundary shared by the WSGI
+        ``start_response(..., exc_info=...)`` path and by the channel's
+        uncaught-exception fallback:
+
+        * If no byte of the response has had a positive ``send`` result, the
+          whole still-queued response suffix (old status/headers/body, chunk
+          frames and any temporary files or file wrappers) is removed and
+          closed, the queue accounting is released, and ``True`` is returned.
+        * If at least one response byte was sent (even only part of the
+          status line), nothing is removed and ``False`` is returned; the
+          caller must re-raise the original exception or close the connection
+          without appending an error page.
+
+        The check and the removal run atomically under ``outbuf_lock``, the
+        same lock under which ``_flush_some`` records positive sends, so a
+        concurrent send and revocation are linearizable in one order or the
+        other.  A ``send`` returning zero never marks anything as sent.
+        """
+        with self.outbuf_lock:
+            start = getattr(task, "response_start_pos", None)
+            if start is None:
+                # The response never reached the header-queueing point, so
+                # there is nothing of it queued or sent.
+                return True
+            if self.out_bytes_sent > start:
+                return False
+            self._revoke_output_suffix_locked(start)
+            return True
+
+    def _close_outbuf(self, outbuf):
+        try:
+            outbuf.close()
+        except Exception:
+            self.logger.exception("Unexpected error when closing an outbuf")
+
+    def _revoke_output_suffix_locked(self, start):
+        # The queued chain covers absolute positions
+        # [out_bytes_sent, out_bytes_appended).  The revoked response starts
+        # at ``start`` and the caller has established out_bytes_sent <= start,
+        # so every queued byte at/after ``start`` belongs to the old response.
+        drop_offset = start - self.out_bytes_sent
+        outbufs = self.outbufs
+
+        cut_index = None
+        keep = 0
+        offset = drop_offset
+        for index, outbuf in enumerate(outbufs):
+            outbuflen = outbuf.__len__()
+            if offset < outbuflen:
+                # The discard point lies inside this buffer; ``keep`` of its
+                # currently-unsent prefix (belonging to earlier output) stays.
+                cut_index = index
+                keep = offset
+                break
+            offset -= outbuflen
+
+        if cut_index is None:
+            # No queued byte sits at/after the boundary (the chain may have
+            # been discarded already by a close).  Reconcile the accounting.
+            self.total_outbufs_len = 0
+            self.out_bytes_appended = self.out_bytes_sent
+            self.current_outbuf_count = 0
+            return
+
+        cut_outbuf = outbufs[cut_index]
+
+        if keep == 0:
+            # The cut buffer belongs entirely to the revoked suffix; close
+            # and remove it together with every later buffer (these may back
+            # temporary files or a wsgi.file_wrapper).
+            for outbuf in outbufs[cut_index:]:
+                self._close_outbuf(outbuf)
+            del outbufs[cut_index:]
+            if not outbufs:
+                # write_soon/_flush_some always expect a writable tail buffer.
+                outbufs.append(OverflowableBuffer(self.adj.outbuf_overflow))
+                self.current_outbuf_count = 0
+            else:
+                # Force the replacement to rotate into a fresh buffer rather
+                # than appending behind the retained prefix buffer.
+                self.current_outbuf_count = self.adj.outbuf_high_watermark
+        else:
+            # Keep the retained prefix of the cut buffer and truncate the
+            # revoked tail; close/remove all whole buffers that follow it.
+            if keep < cut_outbuf.__len__():
+                cut_outbuf.truncate(keep)
+            for outbuf in outbufs[cut_index + 1 :]:
+                self._close_outbuf(outbuf)
+            del outbufs[cut_index + 1 :]
+            self.current_outbuf_count = self.adj.outbuf_high_watermark
+
+        # Release the queued capacity occupied by the revoked suffix and roll
+        # the monotonic append position back to the response boundary so the
+        # replacement starts a fresh accounting span.
+        self.total_outbufs_len = start - self.out_bytes_sent
+        self.out_bytes_appended = start
+
     def service(self):
         """Execute one request. If there are more, we add another task to the
         server at the end."""
@@ -470,7 +597,12 @@ class HTTPChannel(wasyncore.dispatcher):
         except Exception:
             self.logger.exception("Exception while serving %s" % task.request.path)
 
-            if not task.wrote_header:
+            # Same boundary as start_response(..., exc_info=...): only when
+            # no byte of the failed response has been sent to the socket can
+            # the queued response be discarded and the configured default 500
+            # be emitted.  If any byte was sent (even a partial status line)
+            # the connection must be closed without appending an error page.
+            if self.revoke_response_output(task):
                 if self.adj.expose_tracebacks:
                     body = traceback.format_exc()
                 else:
